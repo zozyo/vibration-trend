@@ -10,16 +10,15 @@ Pipeline
    operating level.  Those readings are dropped; the rest are "active".
 2. Rules A/B: too few active readings, or too short an active span, is
    insufficient_data before any shape analysis.
-3. Level curve: a time-windowed upper-mode median of log values, so recurring
-   low and high operating levels collapse onto the operating level while
-   glitches and restart transients are smoothed away.
-4. Opening band: the trimmed opening level plus a tolerance.  The onset is
-   where the curve leaves that band for good (a step or a rise) or first
-   leaves it (a spike).
-5. Shape: opening level against peak and tail level decides no_change,
-   spike_recovery, or a persistent move; for a persistent rise, whether the
-   last third of the post-onset stretch still climbs decides sustained_rise
-   vs step_stable.
+3. Level curve: a running upper-mode median of log values over a reading
+   window, so recurring low/high operating levels collapse onto the operating
+   level while glitches and restart transients are smoothed away.
+4. Shape: the opening level against the tail level, the peak and the trough
+   decides no_change, spike_recovery, or a persistent move.  A persistent move
+   that is still climbing in the last quarter is a sustained_rise; one that has
+   flattened out is a step_stable.
+5. Onset: the first active reading of the new regime, taken from a narrow
+   local level so a gap or a ramp does not smear it.
 6. Confirmation: the brief's reading-count and span gates, rule C, and the
    C/confirmation ambiguity band.
 """
@@ -46,12 +45,12 @@ RULE_C_DAYS = 7.0               # ... this close to the end
 
 EFFECT = 0.14                   # log move that counts as a change
 SPIKE_RECOVER = 0.45            # share of the excursion given back
+SPIKE_DAYS = 2.0                # spike elevation must last this long
+SPIKE_READS = 3                 # ... over at least this many readings
+RISE_SHARE = 0.08               # last-quarter climb / move: rise vs step
 OPEN_Q = 0.25                   # share of the curve used for the opening level
-TAIL_Q = 0.20                   # ... and for the tail level
+TAIL_Q = 0.10                   # ... and for the tail level
 TRIM = 0.25                     # trim for those levels
-TOL_LO, TOL_HI, TOL_REL = 0.07, 0.15, 0.30   # opening-band tolerance
-BAND_CUT = 0.25                 # 10-90% band / span: step vs rise
-BAND_REL = 0.35                 # 10-90% band / time left after onset
 
 
 # ---------------------------------------------------------------- statistics
@@ -77,6 +76,16 @@ def tmed(a, trim=TRIM):
     lo = int(trim * n)
     hi = n - lo
     return med(s[lo:hi]) if hi > lo else med(s)
+
+
+def slope(xs, ys):
+    n = len(xs)
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx <= 0.0:
+        return 0.0
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
 
 
 # ------------------------------------------------------------ floor / levels
@@ -124,94 +133,68 @@ def op_level(lv):
     return s[n // 2]
 
 
-def build_curve(ta, ya, cap=600):
-    """Operating-level curve on a time window, at up to `cap` positions."""
+def level_curve(ya, k):
+    """Upper-mode median over a +/- k/2 reading window, then a 3-point median."""
     n = len(ya)
+    h = k // 2
+    out = []
+    for i in range(n):
+        a = max(0, i - h)
+        b = min(n, i + h + 1)
+        out.append(op_level(ya[a:b]))
+    sm = out[:]
+    for j in range(1, n - 1):
+        sm[j] = med(out[j - 1:j + 2])
+    return sm
+
+
+def thin(ta, ls, cap=600):
+    """Subsample a per-reading curve to at most `cap` positions."""
+    n = len(ls)
     if n <= cap:
-        pos = list(range(n))
-    else:
-        pos = [round(i * (n - 1) / (cap - 1)) for i in range(cap)]
-    win = max((ta[-1] - ta[0]) / 40.0, 0.75)
-    ts, ls = [], []
-    for i in pos:
-        x = ta[i]
-        w = win
-        for _ in range(8):
-            a = bisect.bisect_left(ta, x - w)
-            b = bisect.bisect_right(ta, x + w)
-            if b - a >= 7 or w > ta[-1] - ta[0]:
-                break
-            w *= 1.8
-        if b - a < 3:
-            a, b = max(0, i - 1), min(n, i + 2)
-        ts.append(x)
-        ls.append(op_level(ya[a:b]))
-    sm = ls[:]
-    for j in range(1, len(ls) - 1):
-        sm[j] = med(ls[j - 1:j + 2])
-    return ts, sm
+        return ta, ls
+    pos = [round(i * (n - 1) / (cap - 1)) for i in range(cap)]
+    return [ta[i] for i in pos], [ls[i] for i in pos]
 
 
 # ---------------------------------------------------------------- onset
 
-def cross_time(ts, ls, k, level):
-    """Time the curve crosses `level` going into index k."""
-    if k <= 0:
-        return ts[0]
-    if k >= len(ls):
-        return ts[-1]
-    y0, y1 = ls[k - 1], ls[k]
-    if y1 == y0:
-        return ts[k]
-    f = (level - y0) / (y1 - y0)
-    return ts[k - 1] + min(1.0, max(0.0, f)) * (ts[k] - ts[k - 1])
-
-
-def first_exit(ls, level, above, hold=2):
+def first_elevated(nl, level, above, hold=2):
     """First index outside `level` in the given direction, kept for `hold`."""
-    n = len(ls)
+    n = len(nl)
     pred = (lambda y: y > level) if above else (lambda y: y < level)
-    for k in range(n):
-        if pred(ls[k]) and all(pred(y) for y in ls[k:k + hold]):
-            return k
+    for i in range(n):
+        if pred(nl[i]) and all(pred(y) for y in nl[i:i + hold]):
+            return i
     return None
 
 
-def first_permanent(ts, ls, hi, lo, above):
-    """First sustained departure that is never given back afterwards."""
-    n = len(ls)
-    for k in range(n):
+def first_permanent(nl, level, above):
+    """First index outside `level` that is never given back afterwards."""
+    n = len(nl)
+    for i in range(n):
         if above:
-            if ls[k] <= hi:
-                continue
-            if min(ls[k:]) <= lo:
+            if nl[i] <= level or min(nl[i:]) <= level:
                 continue
         else:
-            if ls[k] >= lo:
+            if nl[i] >= level or max(nl[i:]) >= level:
                 continue
-            if max(ls[k:]) >= hi:
-                continue
-        return k
+        return i
     return None
 
 
-def band_days(ts, ls, k, head, tail):
-    """Days from the onset to the 90% crossing of the move head -> tail."""
-    d = tail - head
-    if abs(d) < 1e-9:
-        return None
-    hi = head + 0.9 * d
-    j = next((i for i in range(k, len(ls))
-              if (ls[i] >= hi if d > 0 else ls[i] <= hi)), None)
-    if j is None:
-        return None
-    return abs(cross_time(ts, ls, j, hi) - ts[k])
+def run_span(ta, nl, level, above):
+    """(readings, days) of the run outside `level` that contains the peak."""
+    pred = (lambda y: y > level) if above else (lambda y: y < level)
+    idx = [i for i in range(len(nl)) if pred(nl[i])]
+    if not idx:
+        return 0, 0.0
+    return len(idx), ta[idx[-1]] - ta[idx[0]]
 
 
 # ---------------------------------------------------------------- confirmation
 
-def confirm(ta, onset, label, ls):
-    """The brief's confirmation gates."""
+def confirm(ta, onset, label, nl):
     i = bisect.bisect_left(ta, onset)
     pre, post = ta[:i], ta[i:]
     if len(pre) < MIN_PRE_N or pre[-1] - pre[0] < MIN_PRE_SPAN:
@@ -220,25 +203,24 @@ def confirm(ta, onset, label, ls):
         return False
     if label == "spike_recovery":
         j = bisect.bisect_left(ta, onset)
-        pre_l = med(ls[:max(3, j)]) if j else ls[0]
-        seg = ls[j:] or ls[-1:]
-        peak = max(seg)
-        tail = med(seg[-max(3, len(seg) // 4):])
-        if peak - pre_l < EFFECT:
+        pre_l = med(nl[:max(3, j)]) if j else nl[0]
+        seg = nl[j:] or nl[-1:]
+        if max(seg) - pre_l < EFFECT:
             return False
-        if peak - tail < SPIKE_RECOVER * (peak - pre_l):
+        if max(seg) - med(seg[-max(3, len(seg) // 4):]) < \
+                SPIKE_RECOVER * (max(seg) - pre_l):
             return False
     return True
 
 
-def tail_shape(ta, onset):
-    """(post count, post span, days from the tail midpoint to the end)."""
+def rule_c(ta, onset):
+    """A clear upward departure only in the last few readings."""
     i = bisect.bisect_left(ta, onset)
     post = ta[i:]
-    if not post:
-        return 0, 0.0, 0.0
+    if not (2 <= len(post) <= RULE_C_MAX):
+        return False
     mid = 0.5 * (ta[i - 1] + ta[i]) if i else ta[0]
-    return len(post), post[-1] - post[0], ta[-1] - mid
+    return ta[-1] - mid < RULE_C_DAYS
 
 
 # ---------------------------------------------------------------- analysis
@@ -257,63 +239,68 @@ def analyze(t, v):
     if ta[-1] - ta[0] < MIN_SPAN:             # rule B
         return "insufficient_data", None
 
-    ts, ls = build_curve(ta, ya)
-    G = len(ls)
+    na = len(ya)
+    ls = level_curve(ya, max(9, min(41, na // 6)))
+    nl = level_curve(ya, 5)
+    ts, cs = thin(ta, ls)
+    G = len(cs)
     if G < 8:
         return "insufficient_data", None
 
+    resid = [ya[i] - ls[i] for i in range(na)]
+    sig = 1.4826 * mad(resid)
+
     qo = max(3, int(OPEN_Q * G))
     qe = max(3, int(TAIL_Q * G))
-    open_ = tmed(ls[:qo])
-    end = tmed(ls[-qe:])
-    peak, trough = max(ls), min(ls)
-    move, up, dn = end - open_, peak - open_, open_ - trough
-    scale = max(abs(move), up, dn)
+    open_ = tmed(cs[:qo])
+    tail = tmed(cs[-qe:])
+    peak, trough = max(cs), min(cs)
+    mv, up, dn = tail - open_, peak - open_, open_ - trough
+    scale = max(abs(mv), up, dn)
     if scale < EFFECT:
         return "no_change", None
 
-    tol = min(TOL_HI, max(TOL_LO, TOL_REL * scale))
-    hi, lo = open_ + tol, open_ - tol
-
-    # Shape first: it decides which edge of the band places the onset.
-    if up >= EFFECT and peak - end >= SPIKE_RECOVER * up:
+    if up >= EFFECT and peak - tail >= SPIKE_RECOVER * up:
         label = "spike_recovery"
-    elif move >= EFFECT:
+    elif mv >= EFFECT:
         label = "sustained_rise"
-    else:
+    elif dn >= EFFECT and tail <= open_ - 0.3 * dn:
         label = "step_stable"
-
-    if move < 0 and label == "step_stable":
-        k = first_permanent(ts, ls, hi, lo, False)
-        onset = cross_time(ts, ls, k, lo) if k is not None else None
+    elif up >= EFFECT and peak - tail >= 0.7 * up:
+        label = "spike_recovery"
     else:
-        k = first_permanent(ts, ls, hi, lo, True)
-        if label == "spike_recovery":
-            k = first_exit(ls, hi, True)
-        onset = cross_time(ts, ls, k, hi) if k is not None else None
-    if onset is None:
         return "no_change", None
 
+    tol = max(0.08 * scale, 2.0 * sig, 1e-3)
+    hi, lo = open_ + tol, open_ - tol
+
     if label == "sustained_rise":
-        head = tmed(ls[:k]) if k >= 4 else open_
-        tail = tmed(ls[k:]) if G - k >= 4 else end
-        w = band_days(ts, ls, k, head, tail)
-        left = ts[-1] - onset
-        if w is not None and left > 0 and w <= BAND_CUT * (ts[-1] - ts[0]) \
-                and w <= BAND_REL * left:
+        L = max(4, G // 4)
+        climb = slope(ts[-L:], cs[-L:]) * (ts[-1] - ts[-L])
+        if climb < RISE_SHARE * max(mv, up):
             label = "step_stable"
 
+    if label == "spike_recovery":
+        i0 = first_elevated(nl, hi, True)
+    elif label == "step_stable" and mv < 0:
+        i0 = first_permanent(nl, lo, False)
+    else:
+        i0 = first_permanent(nl, hi, True)
+    if i0 is None:
+        return "no_change", None
+    onset = ta[i0]
+
+    if label == "spike_recovery":
+        cnt, days = run_span(ta, nl, hi, True)
+        if cnt < SPIKE_READS or days < SPIKE_DAYS:
+            return "no_change", None
+
     onset = min(max(onset, ta[0]), ta[-1])
-    if confirm(ta, onset, label, ls):
+    if confirm(ta, onset, label, nl):
         return label, onset
 
-    # Unconfirmed.  A clear departure only in the last few readings is rule C;
-    # the band between rule C and confirmation is ambiguous either way.
-    cnt, pspan, gap = tail_shape(ta, onset)
-    if 2 <= cnt <= RULE_C_MAX and gap < RULE_C_DAYS:
-        return "insufficient_data", None
-    if cnt == MIN_POST_N or RULE_C_DAYS <= pspan < MIN_POST_SPAN:
-        return "insufficient_data", None
+    # Unconfirmed: rule C, the C/confirmation ambiguity band, or too little
+    # evidence either way.  All of them are insufficient_data.
     return "insufficient_data", None
 
 
