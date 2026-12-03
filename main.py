@@ -25,8 +25,8 @@ def A(t,v):
  else:return N,None
  tol=max(.08*sc,2*g);hi,lo=op+tol,op-tol
  if b==S and u[-1]-u[-n//4]<.08*max(mv,up):b=P
- th=lo if b==P and mv<0 else hi
- i=next((j for j in range(n-2)if min(u[j:j+2])>th),n)
+ if b==K:i=next((j for j in range(n)if u[j]>hi),n)
+ else:i=max([j for j in range(n)if u[j]<=(hi if mv>=0 else lo)],default=-1)+1
  if i>=n:return N,None
  return b,t[i]
 def main():
