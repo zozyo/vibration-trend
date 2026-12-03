@@ -102,7 +102,7 @@ def detect_floor(vals):
         if best is None or g > best[0]:
             best = (g, k)
     g, k = best
-    if g < FLOOR_GAP or k > FLOOR_SHARE * n:
+    if g < FLOOR_GAP or k > FLOOR_SHARE * n or k < 3:
         return None
     lo, hi = lv[:k], lv[k:]
     if lo[-1] - lo[0] > FLOOR_SPREAD:
