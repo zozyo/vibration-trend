@@ -16,8 +16,8 @@ def A(t,v):
  if n>600:d=n//600;t=t[::d];y=y[::d];n=len(y)
  u=[O(y[max(0,i-10):i+11])for i in range(n)]
  g=M([abs(p-q)for p,q in zip(y,u)])
- op=M(u[:max(3,n//4)]);tl=M(u[-n//10:])
- pk,tr=max(u),min(u);mv,up,dn=tl-op,pk-op,op-tr;sc=max(abs(mv),up,dn)
+ op=M(u[:n//4]);tl=M(u[-n//10:])
+ pk=max(u);mv,up,dn=tl-op,pk-op,op-min(u);sc=max(up,dn,-mv)
  if sc<E:return N,None
  if up>=E and pk-tl>=.45*up:b=K
  elif mv>=E:b=S
@@ -33,6 +33,6 @@ def main():
  s=os.getenv('MAKEFUN_INPUT_DIR','/input');d=os.getenv('MAKEFUN_OUTPUT_DIR','/output')
  os.makedirs(d,exist_ok=True)
  for f in glob.glob(s+'/*.in'):
-   x=J.load(open(f));b,o=A(x['timestamps'],x['values'])
-   J.dump({'label':b,'onset_time':o},open(f'{d}/{f.split("/")[-1][:-3]}.out','w'))
+  x=J.load(open(f));b,o=A(x['timestamps'],x['values'])
+  J.dump({'label':b,'onset_time':o},open(f'{d}/{f[len(s)+1:-3]}.out','w'))
 main()
